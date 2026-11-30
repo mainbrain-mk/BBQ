@@ -15,9 +15,11 @@ Selbsttest: BBQ_SELFTEST=1 venv/bin/python mx5_plugin.py
 import json
 import os
 import socket
+import sys
 import threading
 import time
 
+from kivy.event import EventDispatcher
 from kivy.graphics import Color, RoundedRectangle
 from kivy.metrics import sp
 from kivy.properties import NumericProperty
@@ -35,7 +37,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))  # realpath: plugins/bbq ist 
 SOCK = os.environ.get("BBQ_UI_SOCK", os.path.join(HERE, "bbq.sock"))
 STALE_S = 2.0  # bbq.py schickt alle 0,5 s; laenger still = Gateway weg
 NO_PROBE = 0x7FFF  # Fuehler ab
-BASE_W, BASE_H = 1920, 1080  # Designgroesse, alles skaliert mit s = min(B/1920, H/1080) wie Dash 2
+BASE_W, BASE_H = 1920, 1080  # Designgroesse, alles skaliert mit dash2_gui.UI.s
 
 # Farben wie im MX-5-Dash
 BG = (0.03, 0.03, 0.04, 1)
@@ -119,6 +121,19 @@ def _apply(widget, base, s):
         setattr(widget, key, value)
 
 
+class _Scale(EventDispatcher):
+    s = NumericProperty(1.0)
+
+
+def ui_scale():
+    """Skalenfaktor des laufenden Dash 2 (dash2_gui.UI); Dash 1 hat kein dash2_gui -> fest 1,0."""
+    try:
+        from dash2_gui import UI
+    except ImportError:
+        return _Scale()
+    return UI
+
+
 class Card(ButtonBehavior, BoxLayout):
     pass
 
@@ -130,7 +145,9 @@ class GrillScreen(Screen):
         super().__init__(**kw)
         self.link, self._scaled = link, []
         self.edit = None  # (Fuehler 0/1, Wert) waehrend der Zieleingabe
-        self.bind(size=lambda _w, v: setattr(self, "s", max(0.05, min(v[0] / BASE_W, v[1] / BASE_H))))
+        ui = ui_scale()
+        self.s = ui.s
+        ui.bind(s=self.setter("s"))
         self.bind(s=lambda *_: [_apply(w, b, self.s) for w, b in self._scaled])
         self._bg(self, BG)
 
@@ -343,9 +360,14 @@ def selftest():
 
     sent = []
     _link.send = sent.append
+    sys.modules.pop("dash2_gui", None)
+    assert GrillScreen(_link, lambda: None).s == 1.0  # Dash 1: kein dash2_gui
+    ui = _Scale()
+    sys.modules["dash2_gui"] = type(sys)("dash2_gui")
+    sys.modules["dash2_gui"].UI = ui
     scr = GrillScreen(_link, lambda: sent.append("back"), name="t")
-    scr.size = (1024, 600)  # 7"-Fenster: s nach der knapperen Seite
-    assert abs(scr.s - 1024 / 1920) < 1e-9 and abs(scr.status.font_size - sp(34) * 1024 / 1920) < 1e-6
+    ui.s = 1024 / 1920  # Dash 2 im 7"-Fenster
+    assert scr.s == ui.s and abs(scr.status.font_size - sp(34) * 1024 / 1920) < 1e-6
     _link.receive(b'{"show": true, "probes": [80, 32767, 75, 0], "ble": true}')
     scr.refresh()
     assert scr.cards[0][0].text.startswith("80[size=") and list(scr.cards[0][0].color) == list(GREEN)  # 80 >= Ziel 75
@@ -371,8 +393,9 @@ def selftest():
     _link.state = None
     scr.refresh()
     assert scr.codeview.parent is None and "antwortet nicht" in scr.status.text
-    scr.size = (1920, 1080)
+    ui.s = 1.0
     assert scr.s == 1.0 and scr.status.font_size == sp(34)
+    del sys.modules["dash2_gui"]
     print("mx5_plugin selftest ok")
 
 
@@ -430,6 +453,11 @@ elif __name__ == "__main__":
     demo_gateway(SOCK, os.environ.get("BBQ_DEMO", "cycle"))
     _link = Link(SOCK)
     Window.size = tuple(int(v) for v in os.environ.get("BBQ_SIZE", "1920x1080").split("x"))
+    # Ersatz fuer dash2_gui.UI: skaliert wie Dash 2 mit dem Fenster
+    sys.modules["dash2_gui"] = type(sys)("dash2_gui")
+    sys.modules["dash2_gui"].UI = _ui = _Scale()
+    Window.bind(size=lambda _w, v: setattr(_ui, "s", min(v[0] / BASE_W, v[1] / BASE_H)))
+    _ui.s = min(Window.width / BASE_W, Window.height / BASE_H)
 
     class Preview(App):
         def build(self):

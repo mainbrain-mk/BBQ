@@ -58,7 +58,7 @@ Tippen auf eine Karte öffnet die Zieleingabe (−10/−1/+1/+10, **Setzen**), d
 `BBQ_MAC`) und der Code beim Koppeln eines Rechners. Es hat keinen Knopf (`BUTTON = False`): Das Dash zeigt den
 Screen von selbst, solange frische Messwerte kommen, ein Kopplungsdialog oder ein Code ansteht (`wants_screen()`).
 **Schließen** blendet ihn aus, bis `bbq.py` einmal nichts mehr zu zeigen hatte (z. B. Thermometer aus). Eine Fahrt
-geht immer vor. Größen sind für 1920×1080 ausgelegt und skalieren mit der Screen-Größe.
+geht immer vor. Größen sind für 1920×1080 ausgelegt und skalieren mit `dash2_gui.UI.s` (Dash 1: fest 1,0).
 
 `bbq.py` liefert dem Plugin den Zustand über den Unix-Socket `bbq.sock` (siehe [Protokoll](#protokoll)); das
 Plugin findet ihn neben seiner eigenen (aufgelösten) Datei, daher ist der Plugin-Ordner ein Symlink auf diesen
