@@ -20,7 +20,10 @@ import threading
 import time
 
 from kivy.event import EventDispatcher
-from kivy.graphics import Color, RoundedRectangle
+from kivy.core.image import Image as CoreImage
+from kivy.graphics import (Color, Ellipse, PopMatrix, PushMatrix, Rectangle, Rotate, RoundedRectangle, StencilPop,
+                           StencilPush, StencilUnUse, StencilUse)
+from kivy.graphics.texture import Texture
 from kivy.metrics import sp
 from kivy.properties import NumericProperty
 from kivy.uix.behaviors import ButtonBehavior
@@ -45,6 +48,10 @@ CARD_BG = (0.08, 0.09, 0.11, 1)
 TEXT = (0.91, 0.92, 0.96, 1)
 TEXT_DIM = (0.4, 0.42, 0.47, 1)
 GREEN = (0.18, 0.8, 0.32, 1)
+BAR_COLORS = ((0.22, 0.53, 0.9, 1), (0.965, 0.455, 0, 1))  # P1 blau, P2 orange wie in der Android-App
+# Schatten in den Karten wie in der Android-App: Zange (P1) / Gabel (P2), 8 %, gedreht, oben/unten angeschnitten
+SHADOWS = (("tongs.png", 0.42, -18), ("fork.png", 0.58, 18))  # Bild, Mitte in Kartenbreite, Grad (+ = rechts herum)
+SHADOW_ALPHA, SHADOW_HEIGHT = 0.08, 1.2
 
 
 class Link:
@@ -121,6 +128,51 @@ def _apply(widget, base, s):
         setattr(widget, key, value)
 
 
+def mask_texture(path):
+    """PNG (schwarz auf transparent) als weisse Maske: Kivy multipliziert mit Color, faerbt also nicht ein."""
+    src = CoreImage(path).texture
+    px = bytearray(src.pixels)
+    px[0::4] = px[1::4] = px[2::4] = b"\xff" * (len(px) // 4)
+    tex = Texture.create(size=src.size, colorfmt="rgba")
+    tex.blit_buffer(bytes(px), colorfmt="rgba", bufferfmt="ubyte")
+    tex.flip_vertical()
+    return tex
+
+
+class TargetBar(Widget):
+    """Fortschritt Ist/Ziel wie LinearProgressIndicator (Material 3): Balken, Luecke, Spur, Punkt am Ende."""
+
+    def __init__(self, color, screen, **kw):
+        super().__init__(**kw)
+        self.f, self.screen = 0.0, screen
+        with self.canvas:
+            Color(*TEXT[:3], 0.15)
+            self.track = RoundedRectangle()
+            Color(*color)
+            self.fill = RoundedRectangle()
+            self.dot = Ellipse()
+        self.bind(pos=self.draw, size=self.draw)
+        screen.bind(s=self.draw)
+
+    def set(self, f):
+        if f != self.f:
+            self.f = f
+            self.draw()
+
+    def draw(self, *_):
+        h = 12 * self.screen.s
+        x, y, w = self.x, self.center_y - h / 2, self.width
+        fw = w * self.f
+        tx = x + fw + (h if 0 < self.f < 1 else 0)
+        self.fill.pos, self.fill.size, self.fill.radius = (x, y), (fw, h), [h / 2]
+        self.track.pos, self.track.size, self.track.radius = (tx, y), (max(0, x + w - tx), h), [h / 2]
+        self.dot.pos, self.dot.size = (x + w - h, y), (h, h)
+
+
+def target_fraction(p, t):
+    return 0.0 if p is None or p >= NO_PROBE or not t else max(0.0, min(1.0, p / t))
+
+
 class _Scale(EventDispatcher):
     s = NumericProperty(1.0)
 
@@ -163,18 +215,21 @@ class GrillScreen(Screen):
         self.body = FloatLayout()
         page.add_widget(self.body)
         self.main = self.sc(BoxLayout(), spacing=24)
-        self.cards = []
+        self.cards, self.bars = [], []
         for i in range(2):
             card = self.sc(Card(orientation="vertical"), padding=(36, 20))
             self._bg(card, CARD_BG, 14)
+            self._shadow(card, *SHADOWS[i])
             card.add_widget(self.lbl(f"TEMP P{i + 1}", 44, TEXT_DIM, bold=True, halign="left", size_hint_y=0.12))
             ist = self.lbl("–", 360, TEXT, bold=True, markup=True)
+            bar = self.sc(TargetBar(BAR_COLORS[i], self, size_hint_y=None), height=40)
             ziel = self.lbl("", 70, TEXT_DIM, bold=True, size_hint_y=0.2)
-            card.add_widget(ist)
-            card.add_widget(ziel)
+            for w in (ist, bar, ziel):
+                card.add_widget(w)
             card.bind(on_release=lambda _c, n=i: self.open_editor(n))
             self.main.add_widget(card)
             self.cards.append((ist, ziel))
+            self.bars.append(bar)
         self._overlay(self.main, True)
         self._last_probes = None
 
@@ -249,6 +304,32 @@ class GrillScreen(Screen):
         widget.bind(pos=place, size=place)
         self.bind(s=place)
 
+    def _shadow(self, card, image, x, angle):
+        """Zange/Gabel blass hinter dem Karteninhalt, auf die abgerundete Karte beschnitten."""
+        tex = mask_texture(os.path.join(HERE, "assets", image))
+        with card.canvas.before:
+            StencilPush()
+            clip = RoundedRectangle()
+            StencilUse()
+            Color(*TEXT[:3], SHADOW_ALPHA)
+            PushMatrix()
+            rot = Rotate(angle=-angle)  # Kivy dreht gegen den Uhrzeigersinn
+            img = Rectangle(texture=tex)
+            PopMatrix()
+            StencilUnUse()
+            unclip = RoundedRectangle()
+            StencilPop()
+
+        def place(*_):
+            for r in (clip, unclip):
+                r.pos, r.size, r.radius = card.pos, card.size, [14 * self.s]
+            h = card.height * SHADOW_HEIGHT
+            w = h * tex.width / tex.height
+            cx, cy = card.x + card.width * x, card.center_y
+            img.pos, img.size, rot.origin = (cx - w / 2, cy - h / 2), (w, h), (cx, cy)
+        card.bind(pos=place, size=place)
+        self.bind(s=place)
+
     def _overlay(self, widget, on):
         if on and widget.parent is None:
             widget.pos_hint = {"x": 0, "y": 0}  # FloatLayout: sonst bei (0, 0) im Fenster statt im Body
@@ -294,6 +375,7 @@ class GrillScreen(Screen):
                 ist.text = temp_text(p) + unit
                 ist.color = GREEN if t and p is not None and t <= p < NO_PROBE else TEXT
                 ziel.text = f"Ziel {t} °C" if t else "kein Ziel" if probes else ""
+                self.bars[i].set(target_fraction(p, t))
 
         code, paired, pairing = st.get("code"), st.get("paired"), st.get("pairing")
         if code:
@@ -357,6 +439,8 @@ def selftest():
     assert not wants_screen()
     assert temp_text(None) == temp_text(NO_PROBE) == "–" and temp_text(81) == "81"
     assert clamp_target(0) == 1 and clamp_target(300) == 249 and clamp_target(80) == 80
+    assert target_fraction(40, 80) == 0.5 and target_fraction(90, 80) == 1.0 and target_fraction(40, 0) == 0.0
+    assert target_fraction(NO_PROBE, 80) == 0.0 and target_fraction(None, None) == 0.0
 
     sent = []
     _link.send = sent.append
@@ -372,6 +456,7 @@ def selftest():
     scr.refresh()
     assert scr.cards[0][0].text.startswith("80[size=") and list(scr.cards[0][0].color) == list(GREEN)  # 80 >= Ziel 75
     assert scr.cards[1][0].text == "–" and scr.cards[1][1].text == "kein Ziel" and scr.status.text == ""
+    assert scr.bars[0].f == 1.0 and scr.bars[1].f == 0.0
     scr.open_editor(1)
     assert scr.edit == (1, 75) and scr.editor.parent is scr.body
     scr.step(10), scr.step(-1), scr.apply_target()

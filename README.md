@@ -55,7 +55,8 @@ Alle optional, als Umgebungsvariable oder als `KEY=VALUE` in `bbq.env` neben `bb
 
 `mx5_plugin.py` ist ein Plugin für das Kivy-Dash (Dash 2) und ersetzt dort das Tk-Fenster: beide Fühler,
 Tippen auf eine Karte öffnet die Zieleingabe (−10/−1/+1/+10, **Setzen**), dazu „Thermometer koppeln“ (ohne
-`BBQ_MAC`) und der Code beim Koppeln eines Rechners. Es hat keinen Knopf (`BUTTON = False`): Das Dash zeigt den
+`BBQ_MAC`) und der Code beim Koppeln eines Rechners. Design wie in der Android-App: Zange (P1) und Gabel (P2) blass
+in den Karten (`assets/tongs.png`, `assets/fork.png`), darunter ein Balken Ist/Ziel (P1 blau, P2 orange). Es hat keinen Knopf (`BUTTON = False`): Das Dash zeigt den
 Screen von selbst, solange frische Messwerte kommen, ein Kopplungsdialog oder ein Code ansteht (`wants_screen()`).
 **Schließen** blendet ihn aus, bis `bbq.py` einmal nichts mehr zu zeigen hatte (z. B. Thermometer aus). Eine Fahrt
 geht immer vor. Größen sind für 1920×1080 ausgelegt und skalieren mit `dash2_gui.UI.s` (Dash 1: fest 1,0).
