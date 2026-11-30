@@ -8,6 +8,8 @@ gibt es keine funktionierende Android-App mehr. Dieses Projekt ersetzt sie:
 - **`bbq.py`** läuft auf einem Raspberry Pi (oder jedem Linux mit Bluetooth), hält die BLE-Verbindung,
   gibt die Werte verschlüsselt (TLS, Port 51235) an gekoppelte Rechner aus und nimmt von ihnen neue
   Zieltemperaturen an. Mit Display zeigt es ein Vollbildfenster, solange Messwerte kommen.
+- **`mx5_plugin.py`** zeigt dasselbe als Plugin im Kivy-Dash eines MX-5-Renncockpits (statt des Tk-Fensters),
+  siehe [Anzeige als Dash-Plugin](#anzeige-als-dash-plugin).
 - **`bbq_client.py`** ist das Fenster für den Rechner: beide Temperaturen, Klick auf eine Karte setzt das Ziel.
   Qt (PyQt6), folgt den Systemfarben hell/dunkel.
 - **`android/`** ist dieselbe App fürs Handy (Kotlin, Jetpack Compose, ab Android 8), über den Pi oder direkt per
@@ -46,6 +48,40 @@ Alle optional, als Umgebungsvariable oder als `KEY=VALUE` in `bbq.env` neben `bb
 | `BBQ_MAC` | – | Das gekoppelte Thermometer (z. B. `AA:BB:CC:DD:EE:FF`); setzt der Kopplungsdialog |
 | `BBQ_PORT` | `51235` | TCP-Port (TLS) |
 | `BBQ_IDLE_IF` | – | Existiert dieser Pfad, ruht das Gateway (z. B. `/sys/class/net/can0`, wenn der Pi woanders gebraucht wird) |
+| `BBQ_WINDOW` | `1` | `0`: kein eigenes Vollbildfenster, die Anzeige macht das Dash-Plugin |
+| `BBQ_UI_SOCK` | `bbq.sock` neben `bbq.py` | Unix-Socket für die lokale Anzeige (Plugin liest denselben Pfad) |
+
+## Anzeige als Dash-Plugin
+
+`mx5_plugin.py` ist ein Plugin für das Kivy-Dash (Dash 2) und ersetzt dort das Tk-Fenster: beide Fühler,
+Tippen auf eine Karte öffnet die Zieleingabe (−10/−1/+1/+10, **Setzen**), dazu „Thermometer koppeln“ (ohne
+`BBQ_MAC`) und der Code beim Koppeln eines Rechners. Es hat keinen Knopf (`BUTTON = False`): Das Dash zeigt den
+Screen von selbst, solange frische Messwerte kommen, ein Kopplungsdialog oder ein Code ansteht (`wants_screen()`).
+**Schließen** blendet ihn aus, bis `bbq.py` einmal nichts mehr zu zeigen hatte (z. B. Thermometer aus). Eine Fahrt
+geht immer vor. Größen sind für 1920×1080 ausgelegt und skalieren mit der Screen-Größe.
+
+`bbq.py` liefert dem Plugin den Zustand über den Unix-Socket `bbq.sock` (siehe [Protokoll](#protokoll)); das
+Plugin findet ihn neben seiner eigenen (aufgelösten) Datei, daher ist der Plugin-Ordner ein Symlink auf diesen
+Checkout. Dash 1 kennt `BUTTON`/`wants_screen` nicht und zeigt stattdessen einen Knopf „Grill“.
+
+Lokal ansehen, ohne Dash und ohne Thermometer (Demo-Gateway im Skript, braucht Kivy 2.3):
+
+```bash
+venv/bin/pip install kivy==2.3.1
+venv/bin/python mx5_plugin.py                                  # wechselt Messwerte / Code / Koppeln
+BBQ_DEMO=probes BBQ_SIZE=1024x600 venv/bin/python mx5_plugin.py   # ein Zustand, 7"-Fenster
+BBQ_SELFTEST=1 venv/bin/python mx5_plugin.py                   # Selbsttest
+```
+
+Auf dem Pi (Dash-Plugins unter `<dash>/plugins/<name>/mx5_plugin.py`, Dash-venv hat Kivy):
+
+```bash
+ln -sfn ~/bbq ~/canlogs/plugins/bbq                 # Plugin-Ordner = dieser Checkout
+echo BBQ_WINDOW=0 >> ~/bbq/bbq.env                  # Tk-Fenster aus
+sudo systemctl restart bbq                          # danach das Dash neu starten
+```
+
+Zurück zum Tk-Fenster: Zeile `BBQ_WINDOW=0` löschen, Symlink entfernen, beides neu starten.
 
 ## Bedienen
 
@@ -155,6 +191,11 @@ Zwischen Pi und App: TLS, zeilenweise. Der Pi grüßt mit `BBQ/2`; dann `auth <t
 oder `pair <name>` → `code`, `code <123456>` → `paired <token>` + `ok` (sonst `wrong <n>`, `expired`, `busy`).
 Angemeldet kommen Live-Zeilen (`\rHH:MM:SS P1 … °C (Ziel …) P2 …`) und Meldungen; `p1 80` setzt ein Ziel.
 Zum Ausprobieren: `openssl s_client -quiet -connect <pi>:51235`.
+
+Lokal (`bbq.sock`, nur für den Besitzer, ohne TLS und Token): `bbq.py` schickt alle 0,5 s eine JSON-Zeile
+`{"show", "probes": [Ist P1, Ist P2, Ziel P1, Ziel P2] | null, "ble", "pairing": [[Adresse, Name, RSSI]] | null,
+"code": {"code", "name", "id", "left"} | null, "paired": Name | null}` und nimmt `p1 80` sowie
+`mac <Adresse>` (nur ein gerade gefundenes Thermometer, nur ohne `BBQ_MAC`) an. Ansehen: `socat - UNIX:bbq.sock`.
 
 Das Logo liegt als PhotoCraft-Datei mit Ebenen in `assets/bbq-logo.pcraft`.
 

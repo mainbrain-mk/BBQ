@@ -10,10 +10,13 @@ stehen in bbq.clients (Hash, Datum, Name); Zeile loeschen = entkoppeln.
 
 Beim ersten Start (kein BBQ_MAC) zeigt das Display "Thermometer koppeln": gefundene Thermometer
 antippen, die Adresse landet in `bbq.env`. Einstellungen als Umgebungsvariablen oder in `bbq.env`
-neben diesem Skript: BBQ_NAME, BBQ_MAC, BBQ_PORT, BBQ_IDLE_IF (siehe README).
+neben diesem Skript: BBQ_NAME, BBQ_MAC, BBQ_PORT, BBQ_IDLE_IF, BBQ_WINDOW, BBQ_UI_SOCK (siehe README).
+
+Lokale Anzeige: Der Unix-Socket bbq.sock (nur fuer den Besitzer) liefert jede 0,5 s den Anzeigezustand als
+JSON-Zeile (siehe ui_state) und nimmt "p1 80" (Ziel) und "mac <Adresse>" (Thermometer waehlen) an. Das nutzt
+das MX-5-Dash-Plugin mx5_plugin.py; mit BBQ_WINDOW=0 bleibt das eigene Tk-Fenster dann aus.
 """
-import asyncio, hashlib, hmac, os, re, secrets, ssl, struct, subprocess, threading, time
-import tkinter as tk
+import asyncio, hashlib, hmac, json, os, re, secrets, ssl, struct, subprocess, threading, time
 from bleak import BleakClient, BleakScanner
 
 
@@ -53,6 +56,8 @@ IDLE_IF = os.environ.get("BBQ_IDLE_IF", "")  # optional: existiert dieser Pfad, 
 NOTIFY = "fe551582-4180-8a02-ef2c-1b42a0ac3f83"
 WRITE = "fe551581-4180-8a02-ef2c-1b42a0ac3f83"  # Zieltemperatur, Format aus der App "lazy BBQ"
 STALE_S = 10  # so lange ohne Messung -> Fenster weg
+WINDOW = os.environ.get("BBQ_WINDOW", "1") != "0"  # 0: kein Tk-Fenster (Anzeige macht das Dash-Plugin)
+UI_SOCK = os.environ.get("BBQ_UI_SOCK", os.path.join(HERE, "bbq.sock"))
 
 clients = set()
 last = ""  # letzte Temperaturzeile, bekommt jeder neue TCP-Client sofort
@@ -138,6 +143,71 @@ def command(line: bytes):
     return bytes(b + [sum(b) & 0xFF])
 
 
+def set_mac(addr):
+    """Thermometer gewaehlt (Kopplungsdialog): merken, ab dann verbindet ble_main genau dieses."""
+    global MAC
+    save_env(ENV_FILE, "BBQ_MAC", addr)
+    MAC = addr
+    send(f"\nThermometer {addr} gekoppelt\n", log=True)
+
+
+async def set_target(line: bytes, who):
+    """Zielbefehl b"p1 80" ans Thermometer schicken; Fehlertext oder None."""
+    cmd = command(line)
+    if not cmd:
+        return "Befehl: p1 80 oder p2 80 (1 … 249 °C)"
+    if not ble:
+        return "Thermometer nicht verbunden"
+    await ble.write_gatt_char(WRITE, cmd, response=False)
+    send(f"\nZiel {line.decode().strip()} °C gesetzt ({who})\n", log=True)
+    return None
+
+
+def ui_state(now, idle_now):
+    """Was die lokale Anzeige zeigen soll (JSON fuer bbq.sock). show: Anzeige soll sichtbar sein.
+    probes: [Ist P1, Ist P2, Ziel P1, Ziel P2] (°C, 0x7fff = Fuehler ab) oder None; pairing: ohne BBQ_MAC
+    die gefundenen Thermometer [[Adresse, Name, RSSI]], staerkstes zuerst; code: laufende Rechner-Kopplung;
+    paired: Name des eben gekoppelten Rechners."""
+    r, p, done = reading, pending, paired_shown
+    s = {"probes": list(r[:4]) if fresh(r, now, idle_now) else None, "ble": ble is not None,
+         "pairing": None, "code": None, "paired": None}
+    if not MAC and not idle_now:
+        s["pairing"] = sorted(([a, n, rssi] for a, (n, rssi) in candidates.items()), key=lambda c: -(c[2] or -999))
+    if p and now < p[1]:
+        s["code"] = {"code": p[0], "name": p[3], "id": FPR[:8], "left": int(p[1] - now)}
+    elif done and now < done[1]:
+        s["paired"] = done[0]
+    s["show"] = bool(s["probes"] or s["pairing"] is not None or s["code"] or s["paired"])
+    return s
+
+
+async def on_ui(reader, writer):
+    """Lokale Anzeige an bbq.sock: Zustand alle 0,5 s, Befehle "p1 80" und "mac <Adresse>". Kein Token:
+    verbinden kann nur der Besitzer des Sockets (gleicher Benutzer auf dem Pi)."""
+    async def push():
+        while True:
+            writer.write((json.dumps(ui_state(time.monotonic(), idle())) + "\n").encode())
+            await writer.drain()
+            await asyncio.sleep(0.5)
+
+    task = asyncio.create_task(push())
+    try:
+        while line := await reader.readline():
+            word, _, arg = line.decode(errors="replace").strip().partition(" ")
+            if word == "mac":
+                if not MAC and arg in candidates:  # nur ein gerade gefundenes, nur beim Erstkoppeln
+                    set_mac(arg)
+            else:
+                err = await set_target(line, "Display")
+                if err:
+                    print(f"{time.strftime('%F %T')} Display: {err}", flush=True)
+    except Exception as e:  # Dash beendet oder BLE-Abbruch mitten im Schreiben
+        print(f"{time.strftime('%F %T')} Display: {e!r}", flush=True)
+    finally:
+        task.cancel()
+        writer.close()
+
+
 async def on_client(reader, writer):
     """Vor "auth" oder erfolgreicher Kopplung gibt es nur Protokoll-Antworten, keine Daten, keine Befehle."""
     global pending, paired_shown, locked_until
@@ -160,14 +230,9 @@ async def on_client(reader, writer):
             word, _, arg = line.decode(errors="replace").strip().partition(" ")
             now = time.monotonic()
             if who:
-                cmd = command(line)
-                if not cmd:
-                    reply("\nBefehl: p1 80 oder p2 80 (1 … 249 °C)")
-                elif not ble:
-                    reply("\nThermometer nicht verbunden")
-                else:
-                    await ble.write_gatt_char(WRITE, cmd, response=False)
-                    send(f"\nZiel {line.decode().strip()} °C gesetzt ({who})\n", log=True)
+                err = await set_target(line, who)
+                if err:
+                    reply(f"\n{err}")
             elif word == "auth":
                 name = known(arg)
                 if name:
@@ -230,9 +295,21 @@ async def drop_orphans():
         await p.wait()
 
 
+async def start_ui_server(path=None):
+    path = path or UI_SOCK
+    try:
+        os.unlink(path)  # Rest vom letzten Lauf
+    except FileNotFoundError:
+        pass
+    server = await asyncio.start_unix_server(on_ui, path=path)
+    os.chmod(path, 0o600)
+    return server
+
+
 async def ble_main(tls):
     global ble, candidates
     await asyncio.start_server(on_client, port=PORT, ssl=tls)
+    await start_ui_server()
     while True:  # Signal ist schwach: bei Abbruch einfach neu verbinden
         if idle():
             await asyncio.sleep(30)
@@ -273,6 +350,10 @@ def fresh(r, now, idle_now):
 
 def main():
     tls = ensure_cert()  # hier im Hauptthread: scheitert openssl, steht es im Journal und der Dienst startet neu
+    if not WINDOW:  # Anzeige macht das Dash-Plugin ueber bbq.sock
+        asyncio.run(ble_main(tls))
+        return
+    import tkinter as tk
     threading.Thread(target=lambda: asyncio.run(ble_main(tls)), daemon=True).start()
     root = tk.Tk()
     root.title("BBQ")
@@ -306,10 +387,7 @@ def main():
     buttons = {}  # Adresse -> Button
 
     def choose(addr):
-        global MAC
-        save_env(ENV_FILE, "BBQ_MAC", addr)
-        MAC = addr
-        send(f"\nThermometer {addr} gekoppelt\n", log=True)
+        set_mac(addr)
         root.grab_release()
         pair.destroy()
 
@@ -438,6 +516,45 @@ if __name__ == "__main__":
         assert command(b"p1 75\n") == bytes.fromhex("4b00fa000045")  # am Geraet geprueft
         assert command(b"P2 80\r\n") == bytes.fromhex("fa005000004a")
         assert command(b"p1 250") is None and command(b"p3 80") is None and command(b"p1 0") is None
+        # lokale Anzeige (bbq.sock)
+        FPR, MAC, reading, pending, paired_shown = "ABCDEF0123", "", None, None, None
+        candidates = {"BB:BB:BB:BB:BB:BB": ("Day_BQQ", None), "AA:AA:AA:AA:AA:AA": ("Day_BBQ", -60)}
+        s = ui_state(100.0, False)
+        assert s["show"] and s["probes"] is None and s["pairing"] == [["AA:AA:AA:AA:AA:AA", "Day_BBQ", -60],
+                                                                     ["BB:BB:BB:BB:BB:BB", "Day_BQQ", None]]
+        assert not ui_state(100.0, True)["show"]  # ruht: auch kein Kopplungsdialog
+        MAC, reading = "00:11:22:33:44:55", (80, 0x7FFF, 75, 0, 99.0)
+        s = ui_state(100.0, False)
+        assert s["show"] and s["probes"] == [80, 0x7FFF, 75, 0] and s["pairing"] is None and not s["ble"]
+        assert not ui_state(99.0 + STALE_S, False)["show"]
+        pending = ["123456", 150.0, 3, "Laptop", None]
+        assert ui_state(120.0, False)["code"] == {"code": "123456", "name": "Laptop", "id": "ABCDEF01", "left": 30}
+        assert not ui_state(150.0, False)["show"]  # Code abgelaufen, Werte alt
+        pending, paired_shown = None, ("Laptop", 130.0)
+        assert ui_state(120.0, False)["paired"] == "Laptop" and ui_state(120.0, False)["show"]
+        paired_shown, reading, MAC, ENV_FILE = None, None, "", f.name
+
+        async def roundtrip(sock):
+            server = await start_ui_server(sock)
+            assert os.stat(sock).st_mode & 0o077 == 0
+            r, w = await asyncio.open_unix_connection(sock)
+            first = json.loads(await r.readline())
+            # unbekannte Adresse zaehlt nicht, die zweite schon; "p1 80" ohne BLE nur ins Log
+            w.write(b"mac CC:CC:CC:CC:CC:CC\nmac AA:AA:AA:AA:AA:AA\np1 80\n")
+            await w.drain()
+            await asyncio.sleep(0.2)
+            second = json.loads(await r.readline())
+            w.close()
+            server.close()
+            return first, second
+
+        first, second = asyncio.run(roundtrip(f.name + ".sock"))
+        assert first["show"] and first["pairing"] and second["pairing"] is None and MAC == "AA:AA:AA:AA:AA:AA"
+        with open(ENV_FILE) as g:
+            assert g.read() == "BBQ_MAC=AA:AA:AA:AA:AA:AA\n"
+        os.unlink(ENV_FILE)
+        if os.path.exists(f.name + ".sock"):  # ab Python 3.13 raeumt server.close() selbst auf
+            os.unlink(f.name + ".sock")
         print("ok")
     else:
         main()
