@@ -206,7 +206,7 @@ class GrillScreen(Screen):
         page = self.sc(BoxLayout(orientation="vertical"), padding=24, spacing=20)
         self.add_widget(page)
         head = self.sc(BoxLayout(size_hint_y=None), height=90, spacing=20)
-        head.add_widget(self.lbl("GRILL", 40, TEXT_DIM, bold=True, halign="left", size_hint_x=0.3))
+        head.add_widget(self.lbl("BBQ Temperatur", 40, TEXT_DIM, bold=True, halign="left", size_hint_x=0.3))
         self.status = self.lbl("", 34, TEXT_DIM, halign="right")
         head.add_widget(self.status)
         head.add_widget(self.button("Schließen", 34, lambda: on_back(), size_hint_x=None, width=280))
